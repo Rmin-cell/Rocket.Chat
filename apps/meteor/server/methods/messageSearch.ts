@@ -5,6 +5,7 @@ import { Match, check } from 'meteor/check';
 import { Meteor } from 'meteor/meteor';
 
 import { canAccessRoomIdAsync } from '../../app/authorization/server/functions/canAccessRoom';
+import { SearchLogger } from '../../app/search/server/logger/logger';
 import type { IRawSearchResult } from '../../app/search/server/model/ISearchResult';
 import { settings } from '../../app/settings/server';
 import { readSecondaryPreferred } from '../database/readSecondaryPreferred';
@@ -74,15 +75,36 @@ export const messageSearch = async function (
 		};
 	}
 
-	return {
-		message: {
-			docs: await Messages.find(query, {
-				// @ts-expect-error col.s.db is not typed
-				readPreference: readSecondaryPreferred(Messages.col.s.db),
-				...options,
-			}).toArray(),
-		},
-	};
+	// Timeout for message search queries to prevent MongoDB OOM (5 seconds)
+	const MESSAGE_SEARCH_MAX_TIME_MS = 5000;
+
+	try {
+		return {
+			message: {
+				docs: await Messages.find(query, {
+					// @ts-expect-error col.s.db is not typed
+					readPreference: readSecondaryPreferred(Messages.col.s.db),
+					...options,
+					maxTimeMS: MESSAGE_SEARCH_MAX_TIME_MS,
+				}).toArray(),
+			},
+		};
+	} catch (err: unknown) {
+		const isTimeout =
+			(err as { code?: number; codeName?: string; message?: string }).code === 50 ||
+			(err as { codeName?: string }).codeName === 'MaxTimeMSExpired' ||
+			(typeof (err as { message?: string }).message === 'string' &&
+				((err as { message: string }).message.includes('maxTimeMS') || (err as { message: string }).message.includes('time limit')));
+		if (isTimeout) {
+			SearchLogger.warn({ msg: 'Message search exceeded maxTimeMS', userId, text, rid });
+			return {
+				message: {
+					docs: [],
+				},
+			};
+		}
+		throw err;
+	}
 };
 
 Meteor.methods<ServerMethods>({
